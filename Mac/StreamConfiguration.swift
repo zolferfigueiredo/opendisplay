@@ -3,14 +3,14 @@ import Foundation
 /// Capture-resolution / bitrate trade-off. The virtual display runs at the
 /// receiver's size, capped at the Best stream (`canvasPixels`); presets only
 /// scale the captured/encoded stream, so lower presets cut encode, transmit,
-/// and decode work at the cost of sharpness. Best also scales its bitrate with
-/// the stream, so a large one is not starved when much of it moves.
+/// and decode work at the cost of sharpness. Ultra is Best's stream with a
+/// bitrate that grows with it, so a large one is not starved when much of it moves.
 enum StreamQuality: String, CaseIterable {
-    case best, balanced, fast
+    case ultra, best, balanced, fast
 
     var scale: Double {
         switch self {
-        case .best: return 1.0
+        case .ultra, .best: return 1.0
         case .balanced: return 0.75
         case .fast: return 0.5
         }
@@ -18,10 +18,11 @@ enum StreamQuality: String, CaseIterable {
 
     func bitrate(for size: PixelSize, framesPerSecond: Int) -> Int {
         switch self {
-        case .best:
+        case .ultra:
             let bitsPerPixel = 0.2
             let megabits = Double(size.width * size.height * framesPerSecond) * bitsPerPixel / 1_000_000
             return min(80, max(18, Int(megabits.rounded(.up)))) * 1_000_000
+        case .best: return 18_000_000
         case .balanced: return 10_000_000
         case .fast: return 6_000_000
         }
@@ -29,6 +30,7 @@ enum StreamQuality: String, CaseIterable {
 
     var label: String {
         switch self {
+        case .ultra: return "Ultra"
         case .best: return "Best"
         case .balanced: return "Balanced"
         case .fast: return "Fast"
@@ -37,6 +39,7 @@ enum StreamQuality: String, CaseIterable {
 
     var explanation: String {
         switch self {
+        case .ultra: return "Best with more bandwidth, so text stays readable while video plays."
         case .best: return "Highest safe detail for this sender and display."
         case .balanced: return "Lower capture resolution for less latency and bandwidth."
         case .fast: return "Lowest latency and bandwidth, with a softer image. Good for WiFi."
@@ -334,12 +337,12 @@ struct FrameRateLimiter {
     }
 }
 
-/// When to encode the last frame again after the screen stops changing.
+/// Ultra only: when to encode the last frame again after the screen stops changing.
 /// ScreenCaptureKit delivers nothing for a still screen, so without this a
 /// frame that rate control starved stays blocky until something moves.
 struct SettleSharpening {
     static let quietMilliseconds = 150
-    /// A 1440p page replacing video is sharp after 5 at Best's bitrate.
+    /// A 1440p page replacing video is sharp after 5 at Ultra's bitrate.
     static let frames = 10
 
     private var bytesSinceSharpened = 0

@@ -9,18 +9,22 @@ final class StreamConfigurationTests: XCTestCase {
 
         XCTAssertEqual(config.encodedSize, PixelSize(width: 4096, height: 2304))
         XCTAssertEqual(config.framesPerSecond, 55)
-        XCTAssertEqual(config.bitrate, 80_000_000, "above the cap at this size")
+        XCTAssertEqual(config.bitrate, 18_000_000)
     }
 
-    func testBestBitrateFollowsTheStreamSize() throws {
-        func best(_ width: Int, _ height: Int, fps: Int = 60) throws -> Int {
+    func testUltraSendsBestsPictureWithABitrateThatFollowsItsSize() throws {
+        func ultra(_ width: Int, _ height: Int, fps: Int = 60) throws -> Int {
             try VideoStreamConfiguration.make(source: PixelSize(width: width, height: height),
-                                              quality: .best, requestedFramesPerSecond: fps).bitrate
+                                              quality: .ultra, requestedFramesPerSecond: fps).bitrate
         }
-        XCTAssertEqual(try best(2560, 1440), 45_000_000)
-        XCTAssertEqual(try best(2560, 1600), 50_000_000)
-        XCTAssertEqual(try best(2560, 1440, fps: 30), 23_000_000)
-        XCTAssertEqual(try best(640, 360), 18_000_000, "small streams keep the old budget")
+        XCTAssertEqual(try ultra(2560, 1440), 45_000_000)
+        XCTAssertEqual(try ultra(2560, 1600), 50_000_000)
+        XCTAssertEqual(try ultra(2560, 1440, fps: 30), 23_000_000)
+        XCTAssertEqual(try ultra(640, 360), 18_000_000, "never below Best")
+        XCTAssertEqual(try ultra(4096, 2304), 80_000_000, "the cap")
+        let panel = PixelSize(width: 2560, height: 1440)
+        XCTAssertEqual(try VideoStreamConfiguration.make(source: panel, quality: .ultra).encodedSize,
+                       try VideoStreamConfiguration.make(source: panel, quality: .best).encodedSize)
     }
 
     func testFiveKCanvasIsCappedAtTheStreamSoCaptureIsOneToOne() throws {

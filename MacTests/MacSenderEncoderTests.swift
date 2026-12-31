@@ -31,8 +31,12 @@ final class MacSenderEncoderTests: XCTestCase {
         super.setUp()
         Log.captureForTesting(logged.append)
         // Nothing listens on the discard port, should a test ever dial.
+        makeSender(quality: .best)
+    }
+
+    private func makeSender(quality: StreamQuality) {
         sender = MacSender(transport: .tcp(.hostPort(host: "127.0.0.1", port: 9)),
-                           name: "MacSenderEncoderTests", mode: .extend)
+                           name: "MacSenderEncoderTests", mode: .extend, quality: quality)
     }
 
     override func tearDown() {
@@ -438,6 +442,7 @@ final class MacSenderEncoderTests: XCTestCase {
     // MARK: - Sharpening a still screen
 
     func testAStarvedFrameIsSharpenedOnceTheScreenIsStill() throws {
+        makeSender(quality: .ultra)
         try EncoderTestMachine.requireHardwareEncoder(for: configuration())
         let encoder = try sender.setupEncoderForTesting(configuration())
         let frame = try buffer()
@@ -448,7 +453,19 @@ final class MacSenderEncoderTests: XCTestCase {
         XCTAssertEqual(framesSubmitted(to: encoder, after: 1), 1 + SettleSharpening.frames)
     }
 
+    func testOnlyUltraSharpens() throws {
+        try EncoderTestMachine.requireHardwareEncoder(for: configuration())
+        let encoder = try sender.setupEncoderForTesting(configuration())
+        let frame = try buffer()
+        fillWithNoise(frame)
+
+        capture(frame)
+
+        XCTAssertEqual(framesSubmitted(to: encoder, after: 0.6), 1)
+    }
+
     func testASmallChangeIsNotEncodedAgain() throws {
+        makeSender(quality: .ultra)
         try EncoderTestMachine.requireHardwareEncoder(for: configuration())
         let encoder = try sender.setupEncoderForTesting(configuration())
 
@@ -458,6 +475,7 @@ final class MacSenderEncoderTests: XCTestCase {
     }
 
     func testStoppingEndsTheSharpening() throws {
+        makeSender(quality: .ultra)
         try EncoderTestMachine.requireHardwareEncoder(for: configuration())
         let encoder = try sender.setupEncoderForTesting(configuration())
         let frame = try buffer()

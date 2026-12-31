@@ -17,7 +17,7 @@ every device it can reach under **Devices** in its panel.
 ## Over a cable
 
 A cable gives steadier latency than WiFi. It does not need to be fast: the
-stream targets at most 80 Mb/s, about 45 Mb/s at 2560 × 1440.
+stream uses at most 18 Mb/s, or up to 80 Mb/s on **Ultra** quality.
 
 - **iPhone or iPad:** plug it into the Mac with a USB cable that carries
   data (a charge-only cable does not work; USB 2.0 is plenty). Unlock it and

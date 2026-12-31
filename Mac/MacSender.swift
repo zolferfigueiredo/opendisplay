@@ -2906,6 +2906,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// Must be called on `queue`.
     private func scheduleSettleSharpening() {
+        guard quality == .ultra else { return }
         cancelSettleSharpening()
         settleSharpening.screenChanged()
         let framesPerSecond = activeStreamConfigurationSnapshot?.framesPerSecond ?? 60
