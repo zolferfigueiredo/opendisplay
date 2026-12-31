@@ -557,6 +557,15 @@ final class ReceiverVideoView: NSView {
                          "bounds": NSNull(), "hidden": NSNull()]
         return layer
     }()
+    // Intel Macs show a full-screen video with nothing drawn over it through
+    // a different display path, with visibly different colors. This speck
+    // keeps something over the video, so hiding the cursor changes nothing.
+    private let compositingAnchor: CALayer = {
+        let layer = CALayer()
+        layer.backgroundColor = NSColor.black.withAlphaComponent(0.01).cgColor
+        layer.bounds = CGRect(x: 0, y: 0, width: 4, height: 4)
+        return layer
+    }()
     private var cursorNormSize = CGSize.zero
     private var cursorNorm = CGPoint(x: 0.5, y: 0.5)
     private var cursorVisible = false
@@ -573,6 +582,7 @@ final class ReceiverVideoView: NSView {
         // AVSBDL aspect-fits internally (videoGravity) — give it full bounds.
         displayLayer.frame = bounds
         layer?.addSublayer(displayLayer)
+        layer?.addSublayer(compositingAnchor)
         layer?.addSublayer(cursorLayer)
 
         receiver.onCursor = { [weak self] x, y, visible in
@@ -617,6 +627,7 @@ final class ReceiverVideoView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         displayLayer.frame = bounds
+        compositingAnchor.position = CGPoint(x: bounds.midX, y: bounds.midY)
         updateCursorLayout()
         CATransaction.commit()
     }

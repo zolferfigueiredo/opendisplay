@@ -131,6 +131,7 @@ final class StreamReceiver: ObservableObject {
     /// walks the interface list, and input arrives a thousand times a second.
     private var portalGate: (direct: Bool, at: TimeInterval)?
     private var lastCursorSeq: UInt64 = 0
+    private var cursorFlowAcked = false
     // Cursor channel health for the HUD/stats: how many positions landed and
     // how many datagrams never did (sequence gaps + reordered drops). A
     // stuttering pointer with a healthy count means the drawing side; a low
@@ -138,7 +139,7 @@ final class StreamReceiver: ObservableObject {
     private var cursorUpdatesThisWindow = 0
     private var cursorLostThisWindow = 0
     private var cursorPort: UInt16 { port &+ 1 }
-    private let queue = DispatchQueue(label: "receiver.video")
+    let queue = DispatchQueue(label: "receiver.video")
     private var buffer = Data()
     private var formatDesc: CMVideoFormatDescription?
     #if DEBUG
@@ -533,6 +534,7 @@ final class StreamReceiver: ObservableObject {
             self.cursorConnection?.cancel()
             self.cursorConnection = conn
             self.lastCursorSeq = 0
+            self.cursorFlowAcked = false
             conn.stateUpdateHandler = { [weak self] state in
                 guard let self, self.cursorConnection === conn else { return }
                 if case .failed(let error) = state {
@@ -595,21 +597,25 @@ final class StreamReceiver: ObservableObject {
     /// One datagram = one cursor JSON plus `s`, a per-flow sequence. UDP can
     /// reorder, and a stale position after a fresh one reads as jitter, so
     /// anything at or below the last seen sequence is dropped.
-    private func handleCursorDatagram(_ data: Data) {
+    func handleCursorDatagram(_ data: Data) {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               obj["type"] as? String == "cursor",
               let seq = (obj["s"] as? NSNumber)?.uint64Value else { return }
+        if !cursorFlowAcked {
+            // First datagram of this flow: tell the sender the channel truly
+            // delivers. UDP .ready proves only a local route, and a firewalled
+            // port would otherwise eat the cursor forever (PROTOCOL.md 6.3).
+            // Must run before the sequence check: the TCP copy of the same
+            // position can arrive first and make this datagram a duplicate.
+            cursorFlowAcked = true
+            Log.info("cursor channel: receiving datagrams")
+            sendControl(["type": "cursorAck"])
+        }
         // Loss accounting only; the floor itself is enforced in applyCursor,
         // shared with TCP. Counts run slightly hot during the brief window
         // where the sender still mirrors to TCP (duplicates read as drops).
         guard seq > lastCursorSeq else { cursorLostThisWindow += 1; return }
-        if lastCursorSeq == 0 {
-            // First datagram of this flow: tell the sender the channel truly
-            // delivers (UDP .ready proves only a local route — a firewalled
-            // port would otherwise eat the cursor forever, PROTOCOL.md 6.3).
-            Log.info("cursor channel: receiving datagrams")
-            sendControl(["type": "cursorAck"])
-        } else {
+        if lastCursorSeq > 0 {
             cursorLostThisWindow += Int(seq - lastCursorSeq - 1)
         }
         applyCursor(obj)
@@ -941,7 +947,7 @@ final class StreamReceiver: ObservableObject {
     /// channel switch a TCP frame queued behind video would otherwise land
     /// after (and override) a newer UDP position. Old senders put no `s` on
     /// TCP frames; those apply unconditionally, as before.
-    private func applyCursor(_ obj: [String: Any]) {
+    func applyCursor(_ obj: [String: Any]) {
         if let seq = (obj["s"] as? NSNumber)?.uint64Value {
             guard seq > lastCursorSeq else { return }
             lastCursorSeq = seq
@@ -1223,7 +1229,7 @@ final class StreamReceiver: ObservableObject {
 
     // MARK: - Annex B -> CMSampleBuffer
 
-    private func handleAnnexB(_ data: Data) {
+    func handleAnnexB(_ data: Data) {
         // Pure JSON payload = control message (pong, cursor sprite etc.).
         // Video frames also begin with '{' (telemetry prefix) but always
         // contain start codes — the null bytes make them unambiguous even
@@ -1310,6 +1316,29 @@ final class StreamReceiver: ObservableObject {
         enqueueFrame(vclNALUs, captureMs: captureMs, sendMs: sendMs)
     }
 
+    /// The Mac sender's stream carries no color tags, and macOS then shows it
+    /// as BT.709 video: mid grays come out too light and text loses contrast.
+    static func taggedAsSRGB(_ description: CMVideoFormatDescription) -> CMVideoFormatDescription {
+        #if os(macOS)
+        guard CMFormatDescriptionGetExtension(
+                description, extensionKey: kCMFormatDescriptionExtension_TransferFunction) == nil,
+              var extensions = CMFormatDescriptionGetExtensions(description) as? [CFString: Any]
+        else { return description }
+        extensions[kCMFormatDescriptionExtension_ColorPrimaries] = kCMFormatDescriptionColorPrimaries_ITU_R_709_2
+        extensions[kCMFormatDescriptionExtension_YCbCrMatrix] = kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2
+        extensions[kCMFormatDescriptionExtension_TransferFunction] = kCMFormatDescriptionTransferFunction_sRGB
+        let size = CMVideoFormatDescriptionGetDimensions(description)
+        var tagged: CMVideoFormatDescription?
+        CMVideoFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault, codecType: CMFormatDescriptionGetMediaSubType(description),
+            width: size.width, height: size.height,
+            extensions: extensions as CFDictionary, formatDescriptionOut: &tagged)
+        return tagged ?? description
+        #else
+        return description
+        #endif
+    }
+
     private func buildFormatDescription(sps: Data, pps: Data) {
         sps.withUnsafeBytes { spsBuf in
             pps.withUnsafeBytes { ppsBuf in
@@ -1326,6 +1355,7 @@ final class StreamReceiver: ObservableObject {
                     nalUnitHeaderLength: 4,
                     formatDescriptionOut: &formatDesc
                 )
+                formatDesc = formatDesc.map(Self.taggedAsSRGB)
                 if status == noErr, let formatDesc {
                     let dims = CMVideoFormatDescriptionGetDimensions(formatDesc)
                     // Colour tags come from the SPS VUI. A BT.709 transfer tag on
@@ -1370,6 +1400,7 @@ final class StreamReceiver: ObservableObject {
                 }
             }
         }
+        formatDesc = formatDesc.map(Self.taggedAsSRGB)
         if let formatDesc {
             let dims = CMVideoFormatDescriptionGetDimensions(formatDesc)
             Log.info("HEVC format description built: \(dims.width)x\(dims.height)")
@@ -1437,22 +1468,11 @@ final class StreamReceiver: ObservableObject {
         if useMetalPath, onDecodedFrame != nil {
             decodeAndRender(sample, captureMs: captureMs)
         } else {
-            // Display immediately: low latency, no PTS scheduling.
-            if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
-               CFArrayGetCount(attachments) > 0 {
-                let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
-                CFDictionarySetValue(dict,
-                    Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                    Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
-            }
-
-            if displayLayer.status == .failed {
-                Log.info("display layer failed (\(String(describing: displayLayer.error))) — flushing")
-                decodeFlushes += 1
-                displayLayer.flush()
-            }
-            onFrameEnqueued?()
-            displayLayer.enqueue(sample)
+            #if os(macOS)
+            decodeAndDisplay(sample)
+            #else
+            display(sample)
+            #endif
         }
 
         // Per-frame timing for the performance overlay.
@@ -1541,6 +1561,7 @@ final class StreamReceiver: ObservableObject {
                     "inp50": macInputP50.rounded(),
                     "capFps": macCapFps,
                     "dec50": stats.decodeP50.rounded(),
+                    "decErr": decodeErrorCount,
                     "ph50": stats.photonP50.rounded(),
                     "ph95": stats.photonP95.rounded(),
                     "offsetKnown": clockOffsetMs != nil,
@@ -1565,7 +1586,72 @@ final class StreamReceiver: ObservableObject {
         }
     }
 
-    // MARK: - Explicit decode (Metal renderer path)
+    private func display(_ sample: CMSampleBuffer) {
+        // Display immediately: low latency, no PTS scheduling.
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0 {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(dict,
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+        }
+
+        if displayLayer.status == .failed {
+            Log.info("display layer failed (\(String(describing: displayLayer.error))) — flushing")
+            decodeFlushes += 1
+            displayLayer.flush()
+        }
+        onFrameEnqueued?()
+        displayLayer.enqueue(sample)
+    }
+
+    // MARK: - Explicit decode
+
+    /// The display layer is free to skip frames. Skipping a compressed one
+    /// silently damages every frame after it, so the layer only gets finished
+    /// pictures. Runs in the background: cursor updates share `queue`.
+    private func decodeAndDisplay(_ sample: CMSampleBuffer) {
+        ensureDecompressionSession()
+        guard let session = decompressionSession else { return }
+        let started = nowMs
+        let status = VTDecompressionSessionDecodeFrame(
+            session, sampleBuffer: sample, flags: [._EnableAsynchronousDecompression], infoFlagsOut: nil
+        ) { [weak self] status, _, image, _, _ in
+            guard let self else { return }
+            self.queue.async {
+                guard session === self.decompressionSession else { return }
+                guard status == noErr, let image, let picture = Self.sample(showing: image) else {
+                    self.noteDecodeError(status)
+                    return
+                }
+                self.decodeWindow.append(self.nowMs - started)
+                self.display(picture)
+            }
+        }
+        if status != noErr { noteDecodeError(status) }
+    }
+
+    private func noteDecodeError(_ status: OSStatus) {
+        if decodeErrorCount % 60 == 0 { Log.info("decode error: \(status) (\(decodeErrorCount) before)") }
+        decodeErrorCount += 1
+        if status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr {
+            decompressionSession = nil
+        }
+        requestKeyframeIfNeeded()
+    }
+
+    private static func sample(showing image: CVImageBuffer) -> CMSampleBuffer? {
+        var format: CMVideoFormatDescription?
+        CMVideoFormatDescriptionCreateForImageBuffer(
+            allocator: kCFAllocatorDefault, imageBuffer: image, formatDescriptionOut: &format)
+        guard let format else { return nil }
+        var timing = CMSampleTimingInfo.invalid
+        var sample: CMSampleBuffer?
+        CMSampleBufferCreateReadyWithImageBuffer(
+            allocator: kCFAllocatorDefault, imageBuffer: image, formatDescription: format,
+            sampleTiming: &timing, sampleBufferOut: &sample)
+        return sample
+    }
 
     private func ensureDecompressionSession() {
         guard let formatDesc else { return }

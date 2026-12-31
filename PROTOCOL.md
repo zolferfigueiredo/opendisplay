@@ -404,7 +404,7 @@ and the stylus would go dead; the fallback keeps it usable.)
 **`stats`** is free-form telemetry the sender only logs, so both ends stay
 diagnosable from one log file. The official receiver sends it every ~5 s
 with fields like `transport`, `fps`, `mbps`, `e2e50`, `e2e95`, `enc50`,
-`rtt`, `stalls`, `dec50`, `ph50`, `ph95`, `offsetKnown`. No field is
+`rtt`, `stalls`, `dec50`, `decErr`, `ph50`, `ph95`, `offsetKnown`. No field is
 normative; senders MUST accept any object.
 
 **`sleeping`** and **`closing`** let the
@@ -497,13 +497,17 @@ UDP where a lost or late datagram costs nothing: the next one supersedes it.
   older sender) applies unconditionally.
 * **Delivery confirmation.** `.ready` on a UDP socket proves only a local
   route — a firewalled port would swallow the cursor silently. On the
-  first accepted datagram of a flow the receiver sends `cursorAck` (a
-  control message with no other fields) over TCP. Until it arrives the
+  first valid datagram of a flow the receiver sends `cursorAck` (a
+  control message with no other fields) over TCP, even when it drops that
+  datagram because its TCP copy arrived first. Until it arrives the
   sender MUST keep mirroring every position onto TCP (same `s`, so the
   receiver deduplicates); if no ack arrives within a few seconds the
   sender SHOULD drop the UDP flow and stay on TCP. A receiver that stops
   listening mid-session SHOULD re-send `hello` without `cursorPort` to
   withdraw the offer.
+* **Repeats.** A sender MAY repeat an unchanged position (with a new `s`).
+  The Mac sender does so every 100 ms, so the receiver's Wi-Fi radio does
+  not doze and hold back the next packet.
 * **Mixing.** A sender MAY switch between UDP and TCP for `cursor` at any
   time. Both deliver into the same cursor state on the receiver.
 * **Firewall note.** A receiver offering the channel now also listens on
