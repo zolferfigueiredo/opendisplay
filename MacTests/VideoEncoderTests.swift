@@ -49,6 +49,17 @@ final class VideoEncoderTests: XCTestCase {
                        PixelSize(width: 640, height: 360))
     }
 
+    /// A decoder that holds one picture cannot draw from an older one.
+    func testAFrameIsOnlyEverDrawnFromTheOneBeforeIt() throws {
+        try requireHardwareEncoder()
+        let encoder = try makeEncoder()
+        defer { encoder.invalidate() }
+
+        let frame = try encodeAndWait(encoder, try buffer(), at: 0).get()
+
+        XCTAssertEqual(try referenceFrames(inH264Keyframe: frame.data), 1)
+    }
+
     func testFirstHEVCFrameStartsWithVPSThenSPSThenPPS() throws {
         let hevc = VideoStreamConfiguration.hevcCodec
         try requireHardwareEncoder(hevc)
@@ -484,7 +495,7 @@ final class VideoEncoderTests: XCTestCase {
         let base = configuration().bitrate
         XCTAssertEqual(bitrate(of: encoder), base)
 
-        encoder.setBitrate(base * 4)   // what settle refinement does
+        encoder.setBitrate(base * 4)
         XCTAssertEqual(bitrate(of: encoder), base * 4)
 
         encoder.setBitrate(0)
@@ -939,6 +950,27 @@ final class VideoEncoderTests: XCTestCase {
 
     /// The picture size a decoder gets from a keyframe's leading parameter
     /// sets, parsed by Core Media the way the receivers do it.
+    /// `max_num_ref_frames` of a High profile SPS (H.264 7.3.2.1.1).
+    private func referenceFrames(inH264Keyframe data: Data) throws -> Int {
+        let sps = try XCTUnwrap(units(data).first)
+        var bits = sps.dropFirst(4).flatMap { byte in (0..<8).map { Int(byte >> (7 - $0)) & 1 } }[...]
+        func number() -> Int {
+            let zeros = bits.prefix { $0 == 0 }.count
+            let value = bits.dropFirst(zeros).prefix(zeros + 1).reduce(0) { $0 * 2 + $1 }
+            bits = bits.dropFirst(2 * zeros + 1)
+            return value - 1
+        }
+        for _ in 0..<4 { _ = number() }   // sps id, chroma format, luma and chroma depth
+        let flags = Array(bits.prefix(2)) // transform bypass, scaling matrix
+        bits = bits.dropFirst(2)
+        XCTAssertEqual(flags, [0, 0])
+        _ = number()                      // log2_max_frame_num
+        let orderType = number()
+        if orderType == 0 { _ = number() }
+        XCTAssertNotEqual(orderType, 1)
+        return number()
+    }
+
     private func encodedSize(ofKeyframe data: Data, hevc: Bool) throws -> PixelSize {
         let sets = Array(units(data).prefix(hevc ? 3 : 2))
         let pointers: [UnsafePointer<UInt8>] = sets.map { set in

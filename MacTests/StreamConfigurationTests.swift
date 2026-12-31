@@ -9,7 +9,18 @@ final class StreamConfigurationTests: XCTestCase {
 
         XCTAssertEqual(config.encodedSize, PixelSize(width: 4096, height: 2304))
         XCTAssertEqual(config.framesPerSecond, 55)
-        XCTAssertEqual(config.bitrate, 18_000_000)
+        XCTAssertEqual(config.bitrate, 80_000_000, "above the cap at this size")
+    }
+
+    func testBestBitrateFollowsTheStreamSize() throws {
+        func best(_ width: Int, _ height: Int, fps: Int = 60) throws -> Int {
+            try VideoStreamConfiguration.make(source: PixelSize(width: width, height: height),
+                                              quality: .best, requestedFramesPerSecond: fps).bitrate
+        }
+        XCTAssertEqual(try best(2560, 1440), 45_000_000)
+        XCTAssertEqual(try best(2560, 1600), 50_000_000)
+        XCTAssertEqual(try best(2560, 1440, fps: 30), 23_000_000)
+        XCTAssertEqual(try best(640, 360), 18_000_000, "small streams keep the old budget")
     }
 
     func testFiveKCanvasIsCappedAtTheStreamSoCaptureIsOneToOne() throws {
@@ -418,5 +429,46 @@ final class StreamConfigurationTests: XCTestCase {
         XCTAssertEqual(capability.codec, "h264")
         XCTAssertEqual(capability.maxWidth, 4096)
         XCTAssertNil(capability.maxHeight)
+    }
+}
+
+final class SettleSharpeningTests: XCTestCase {
+    private let budget = 90_000
+    private var sharpening = SettleSharpening()
+
+    /// How many frames are encoded again once the screen is quiet.
+    private func framesOnceQuiet() -> Int {
+        var count = 0
+        while count < 100, sharpening.shouldEncodeAgain(frameBudget: budget) { count += 1 }
+        return count
+    }
+
+    func testALargeChangeIsSharpened() {
+        sharpening.noteEncoded(bytes: budget)
+        sharpening.screenChanged()
+        XCTAssertEqual(framesOnceQuiet(), SettleSharpening.frames)
+    }
+
+    func testABlinkingCaretIsLeftAlone() {
+        sharpening.noteEncoded(bytes: 1_000)
+        sharpening.screenChanged()
+        XCTAssertEqual(framesOnceQuiet(), 0)
+    }
+
+    func testASmallChangeAfterSharpeningDoesNotRepeatIt() {
+        sharpening.noteEncoded(bytes: budget)
+        sharpening.screenChanged()
+        _ = framesOnceQuiet()
+        sharpening.noteEncoded(bytes: 1_000)
+        sharpening.screenChanged()
+        XCTAssertEqual(framesOnceQuiet(), 0)
+    }
+
+    func testAChangeDuringSharpeningStartsItOver() {
+        sharpening.noteEncoded(bytes: budget)
+        sharpening.screenChanged()
+        for _ in 0..<3 { _ = sharpening.shouldEncodeAgain(frameBudget: budget) }
+        sharpening.screenChanged()
+        XCTAssertEqual(framesOnceQuiet(), SettleSharpening.frames)
     }
 }

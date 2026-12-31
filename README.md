@@ -141,7 +141,7 @@ charge-only USB cable will **not** work. Look for a cable described as a
 *data*, *sync*, or *charging and data-transfer* cable. A data-capable USB 2.0
 cable is enough; USB 3, Thunderbolt, and video Alt Mode are not required.
 OpenDisplay streams video over a TCP connection through macOS's built-in
-`usbmuxd`, not as a USB video device. Its highest-quality preset uses 18 Mb/s,
+`usbmuxd`, not as a USB video device. Its highest-quality preset uses at most 80 Mb/s,
 well below USB 2.0's 480 Mb/s high-speed link rate, so USB 2.0 has ample
 bandwidth for the stream. USB 1.x is not supported or tested. For best
 reliability, use a known-good data/sync cable, unlock the device, accept the
@@ -199,7 +199,7 @@ setting, and video filling the receiver's screen (fullscreen). If you want to
 tune it, four things matter.
 
 *1. The connection.* A cable gives steadier latency than WiFi, but it does not
-need to be fast: the stream uses at most 18 Mb/s.
+need to be fast: the stream targets at most 80 Mb/s, about 45 Mb/s at 2560 × 1440.
 
 - iPhone or iPad: any USB data cable (see the USB question above).
 - Mac receiver: a Thunderbolt or USB4 cable, Ethernet, or a USB-C data cable

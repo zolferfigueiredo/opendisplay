@@ -478,6 +478,9 @@ final class VideoEncoder {
     /// else goes through the methods above, under the lock.
     var sessionForTesting: VTCompressionSession { withState { $0.session } }
 
+    /// Test seam: how many frames were handed to VideoToolbox.
+    var framesSubmittedForTesting: Int { withState { Int($0.nextFrameID) } }
+
     /// Test seam: answer the oldest frame in flight the way VideoToolbox
     /// does when it rejects one (`status`, no frame), on the caller's
     /// thread. For machines whose encoder cannot be made to reject output.
@@ -543,6 +546,9 @@ final class VideoEncoder {
             (kVTCompressionPropertyKey_MaxKeyFrameInterval, 3600 as CFNumber),
             (kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 60 as CFNumber),
             (kVTCompressionPropertyKey_MaxFrameDelayCount, 0 as CFNumber),
+            // The low-latency encoder otherwise parks 11 long-term pictures after
+            // each keyframe, and every receiver's decoder has to track them.
+            (kVTCompressionPropertyKey_ReferenceBufferCount, 1 as CFNumber),
             (kVTCompressionPropertyKey_AverageBitRate, bitrate as CFNumber),
             (kVTCompressionPropertyKey_ExpectedFrameRate, configuration.framesPerSecond as CFNumber),
             (kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue),

@@ -3,7 +3,8 @@ import Foundation
 /// Capture-resolution / bitrate trade-off. The virtual display runs at the
 /// receiver's size, capped at the Best stream (`canvasPixels`); presets only
 /// scale the captured/encoded stream, so lower presets cut encode, transmit,
-/// and decode work at the cost of sharpness.
+/// and decode work at the cost of sharpness. Best also scales its bitrate with
+/// the stream, so a large one is not starved when much of it moves.
 enum StreamQuality: String, CaseIterable {
     case best, balanced, fast
 
@@ -15,9 +16,12 @@ enum StreamQuality: String, CaseIterable {
         }
     }
 
-    var bitrate: Int {
+    func bitrate(for size: PixelSize, framesPerSecond: Int) -> Int {
         switch self {
-        case .best: return 18_000_000
+        case .best:
+            let bitsPerPixel = 0.2
+            let megabits = Double(size.width * size.height * framesPerSecond) * bitsPerPixel / 1_000_000
+            return min(80, max(18, Int(megabits.rounded(.up)))) * 1_000_000
         case .balanced: return 10_000_000
         case .fast: return 6_000_000
         }
@@ -171,7 +175,8 @@ struct VideoStreamConfiguration: Equatable {
                 fps = safeH264FrameRate(width: size.width, height: size.height,
                                         requested: fps)
             }
-            return Self(codec: codec, encodedSize: size, bitrate: quality.bitrate,
+            return Self(codec: codec, encodedSize: size,
+                        bitrate: quality.bitrate(for: size, framesPerSecond: fps),
                         framesPerSecond: fps)
         }
 
@@ -325,6 +330,32 @@ struct FrameRateLimiter {
         } else {
             nextDeadline = time + interval
         }
+        return true
+    }
+}
+
+/// When to encode the last frame again after the screen stops changing.
+/// ScreenCaptureKit delivers nothing for a still screen, so without this a
+/// frame that rate control starved stays blocky until something moves.
+struct SettleSharpening {
+    static let quietMilliseconds = 150
+    /// A 1440p page replacing video is sharp after 5 at Best's bitrate.
+    static let frames = 10
+
+    private var bytesSinceSharpened = 0
+    private var remaining = 0
+
+    mutating func noteEncoded(bytes: Int) { bytesSinceSharpened += bytes }
+
+    mutating func screenChanged() { remaining = Self.frames }
+
+    /// `frameBudget` is the bitrate's share for one frame. Changes that add up
+    /// to less were never starved: a blinking caret must not keep the encoder
+    /// and the radio busy.
+    mutating func shouldEncodeAgain(frameBudget: Int) -> Bool {
+        guard remaining > 0, bytesSinceSharpened >= frameBudget else { return false }
+        remaining -= 1
+        if remaining == 0 { bytesSinceSharpened = 0 }
         return true
     }
 }

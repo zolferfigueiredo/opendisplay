@@ -75,13 +75,16 @@ Two limits come from macOS and the video codec:
 
 | Quality | Pixels sent | Bitrate | What the panel says |
 |---|---|---|---|
-| **Best**, the default | All of them | 18 Mb/s | Highest safe detail for this sender and display. |
+| **Best**, the default | All of them | 18 to 80 Mb/s, by size and frame rate (45 Mb/s at 2560 × 1440) | Highest safe detail for this sender and display. |
 | **Balanced** | 75% each way | 10 Mb/s | Lower capture resolution for less latency and bandwidth. |
 | **Fast** | 50% each way | 6 Mb/s | Lowest latency and bandwidth, with a softer image. Good for WiFi. |
 
 Quality does not change the size of the desktop, only how much of its detail
 is sent: Balanced and Fast are softer, but encoding is faster, so motion is
 smoother and latency lower. Changing it restarts every connection.
+
+After a big change, such as a video that stops, the Mac sends the still
+picture a few more times so that text does not stay blurred.
 
 ## Frame rate and codec
 
