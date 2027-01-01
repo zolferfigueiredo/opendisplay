@@ -218,6 +218,12 @@ final class StreamReceiver: ObservableObject {
         queue.async { self.onFrameEnqueued = handler }
     }
     private var decompressionSession: VTDecompressionSession?
+    /// On an Intel Mac a decode call can block for the whole frame. Cursor and
+    /// control messages share `queue`, so it only hands frames over.
+    let decodeQueue = DispatchQueue(label: "receiver.decode")
+    /// With this many frames waiting, `queue` waits too, so the sender skips
+    /// frames instead of this end piling them up.
+    private let decodeSlots = DispatchSemaphore(value: 3)
     private var decodeWindow: [Double] = []
     private var photonWindow: [Double] = []
     private var loggedDisplayPath = false
@@ -978,7 +984,7 @@ final class StreamReceiver: ObservableObject {
         // when video setup failed.
         displayLayer.flushAndRemoveImage()
         if let session = decompressionSession {
-            VTDecompressionSessionInvalidate(session)
+            invalidate(session)
             decompressionSession = nil
         }
         decodeWindow.removeAll(keepingCapacity: true)
@@ -1609,26 +1615,39 @@ final class StreamReceiver: ObservableObject {
 
     /// The display layer is free to skip frames. Skipping a compressed one
     /// silently damages every frame after it, so the layer only gets finished
-    /// pictures. Runs in the background: cursor updates share `queue`.
+    /// pictures.
     private func decodeAndDisplay(_ sample: CMSampleBuffer) {
         ensureDecompressionSession()
         guard let session = decompressionSession else { return }
         let started = nowMs
-        let status = VTDecompressionSessionDecodeFrame(
-            session, sampleBuffer: sample, flags: [._EnableAsynchronousDecompression], infoFlagsOut: nil
-        ) { [weak self] status, _, image, _, _ in
-            guard let self else { return }
-            self.queue.async {
-                guard session === self.decompressionSession else { return }
-                guard status == noErr, let image, let picture = Self.sample(showing: image) else {
-                    self.noteDecodeError(status)
-                    return
+        let slots = decodeSlots
+        slots.wait()
+        decodeQueue.async { [weak self] in
+            let status = VTDecompressionSessionDecodeFrame(
+                session, sampleBuffer: sample, flags: [._EnableAsynchronousDecompression], infoFlagsOut: nil
+            ) { [weak self] status, _, image, _, _ in
+                guard let self else { return }
+                self.queue.async {
+                    guard session === self.decompressionSession else { return }
+                    guard status == noErr, let image, let picture = Self.sample(showing: image) else {
+                        self.noteDecodeError(status)
+                        return
+                    }
+                    self.decodeWindow.append(self.nowMs - started)
+                    self.display(picture)
                 }
-                self.decodeWindow.append(self.nowMs - started)
-                self.display(picture)
+            }
+            slots.signal()
+            guard status != noErr, let self else { return }
+            self.queue.async {
+                if session === self.decompressionSession { self.noteDecodeError(status) }
             }
         }
-        if status != noErr { noteDecodeError(status) }
+    }
+
+    /// Ends the session after the frames that still wait for it.
+    private func invalidate(_ session: VTDecompressionSession) {
+        decodeQueue.async { VTDecompressionSessionInvalidate(session) }
     }
 
     private func noteDecodeError(_ status: OSStatus) {
@@ -1659,7 +1678,7 @@ final class StreamReceiver: ObservableObject {
             if VTDecompressionSessionCanAcceptFormatDescription(session, formatDescription: formatDesc) {
                 return
             }
-            VTDecompressionSessionInvalidate(session)
+            invalidate(session)
             decompressionSession = nil
         }
         // NV12: the decoder's native output — BGRA would add a conversion

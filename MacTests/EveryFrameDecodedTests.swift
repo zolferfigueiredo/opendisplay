@@ -71,6 +71,36 @@ final class EveryFrameDecodedTests: XCTestCase {
                        kCVImageBufferTransferFunction_sRGB as String)
     }
 
+    func testASlowDecoderDoesNotHoldUpTheOtherMessages() throws {
+        let frames = try encoded([60, 120])
+        receiver.decodeQueue.suspend()
+        for frame in frames { receiver.queue.sync { receiver.handleAnnexB(frame) } }
+        Thread.sleep(forTimeInterval: 0.3)
+        XCTAssertEqual(layer.received.count, 0, "decoded on the queue the cursor shares")
+
+        receiver.decodeQueue.resume()
+        let all = expectation(for: NSPredicate { [layer] _, _ in layer.received.count == 2 }, evaluatedWith: nil)
+        wait(for: [all], timeout: 5)
+    }
+
+    func testADecoderThatCannotKeepUpSlowsTheSenderInsteadOfPilingUpFrames() throws {
+        let frames = try encoded((0..<6).map { UInt8(40 + $0 * 30) })
+        receiver.decodeQueue.suspend()
+        let accepted = expectation(description: "all frames accepted")
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async { [receiver] in
+            for frame in frames { receiver.queue.sync { receiver.handleAnnexB(frame) } }
+            done.signal()
+            accepted.fulfill()
+        }
+        XCTAssertEqual(done.wait(timeout: .now() + 0.5), .timedOut, "frames pile up without a limit")
+
+        receiver.decodeQueue.resume()
+        wait(for: [accepted], timeout: 5)
+        let all = expectation(for: NSPredicate { [layer] _, _ in layer.received.count == 6 }, evaluatedWith: nil)
+        wait(for: [all], timeout: 5)
+    }
+
     func testAFrameThatCannotBeDecodedAsksForAFreshPicture() throws {
         let asked = expectation(description: "asked for a keyframe")
         Log.captureForTesting { if $0.hasPrefix("requesting keyframe") { asked.fulfill() } }
