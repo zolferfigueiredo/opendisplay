@@ -31,6 +31,37 @@ enum SenderTransport {
     case accessory(serial: String)         // Android over USB in accessory mode (AOA)
 }
 
+/// Decides when the cursor position goes to the receiver.
+struct CursorEcho {
+    /// A receiver's Wi-Fi radio dozes between packets, and the next one then
+    /// waits up to 0.3 s. Repeating a still position at this pace prevents it.
+    private static let keepAwakeInterval: TimeInterval = 0.1
+
+    private var x = -1.0
+    private var y = -1.0
+    private var visible = false
+    private var sentAt: TimeInterval = 0
+
+    /// The last position, as the fields of a `cursor` message.
+    var fields: String {
+        visible ? String(format: "\"x\":%.4f,\"y\":%.4f,\"v\":1", x, y) : "\"v\":0"
+    }
+
+    /// The fields to send now, or nil when there is nothing to send.
+    mutating func poll(at location: CGPoint, in bounds: CGRect, now: TimeInterval) -> String? {
+        let inside = bounds.contains(location)
+        let newX = (location.x - bounds.minX) / bounds.width
+        let newY = (location.y - bounds.minY) / bounds.height
+        let changed = inside != visible
+            || inside && (abs(newX - x) > 0.0004 || abs(newY - y) > 0.0004)
+        guard changed || now - sentAt >= Self.keepAwakeInterval else { return nil }
+        if inside { (x, y) = (newX, newY) }
+        visible = inside
+        sentAt = now
+        return fields
+    }
+}
+
 @available(macOS 14.0, *)
 final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
@@ -285,14 +316,14 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     // the session decides to redial (scheduleReconnect/switchTransport):
     // dial-phase failures take the grace/refusal rules, never this exit.
     private var currentPathDirectLink = false
-    private var lastCursorSent: (x: Double, y: Double, visible: Bool) = (-1, -1, false)
+    private var cursorEcho = CursorEcho()
     private var lastCursorPNGHash = 0
     // Cursor side channel (UDP, WiFi only): positions queue behind video
     // frames on the shared TCP socket and stutter under head-of-line
     // blocking. Opened when hello advertises cursorPort; while ready,
     // pollCursorPosition sends there instead. Sprites stay on TCP (up to
     // 24 KB, must arrive intact). Network state lives on `queue`; position
-    // sampling, sequencing, and `lastCursorSent` live on `cursorQueue`.
+    // sampling, sequencing, and `cursorEcho` live on `cursorQueue`.
     // The lock only publishes UDP readiness across those two queues.
     private let cursorNetworkLock = NSLock()
     private var cursorConnection: NWConnection?
@@ -375,20 +406,11 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Debounced replay after encoder/send backpressure drops a frame.
     /// At most one timer is active; each new drop resets the 30ms deadline.
     private var dropReplayTimer: DispatchSourceTimer?
-    #if DEBUG
-    /// Settle refinement (#322 step 2, Debug-only experiment): once capture has been
-    /// quiet for `refineIdleMs`, re-encode `lastPixelBuffer` for
-    /// `refineFrames` frames at `refineBoost` x the base bitrate. One timer,
-    /// cancelled and replaced by every changed capture frame.
-    private let refineFrames = UserDefaults.standard.integer(forKey: "refineFrames")
-    private let refineBoost = UserDefaults.standard.object(forKey: "refineBoost") == nil
-        ? 4.0 : UserDefaults.standard.double(forKey: "refineBoost")
-    private let refineIdleMs = UserDefaults.standard.object(forKey: "refineIdleMs") == nil
-        ? 150 : UserDefaults.standard.integer(forKey: "refineIdleMs")
-    private var refineTimer: DispatchSourceTimer?
-    private var refineRemaining = 0
-    #endif
-    /// Bitrate the encoder was configured with; refinement restores it.
+    /// Restarted by every changed capture frame, so it only fires on a still
+    /// screen. Both on `queue`.
+    private var settleTimer: DispatchSourceTimer?
+    private var settleSharpening = SettleSharpening()
+    /// Bitrate the encoder was configured with.
     private var baseBitrate = 0
 
     init(transport: SenderTransport, name: String, mode: CaptureMode,
@@ -1460,9 +1482,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         invalidateEncoder()
         virtualDisplay = nil   // releasing it removes the display
         cancelDropReplayTimer()
-        #if DEBUG
-        queue.async { [weak self] in self?.cancelSettleRefinement() }
-        #endif
+        queue.async { [weak self] in self?.cancelSettleSharpening() }
         queue.async { [weak self] in
             self?.dialTask?.cancel()
             // Unblock a start() that is still waiting for the hello.
@@ -1746,7 +1766,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // rejected when they eventually reach the sender queue.
         cursorQueue.async {
             self.cursorSeq = 0
-            self.lastCursorSent = (-1, -1, false)
+            self.cursorEcho = CursorEcho()
             self.cursorSessionGeneration = readyGeneration
         }
         everConnected = true
@@ -2298,7 +2318,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         cursorQueue.async { [weak self] in
             guard let self else { return }
             self.cursorTimer?.cancel()
-            self.lastCursorSent = (-1, -1, false)
+            self.cursorEcho = CursorEcho()
             let timer = DispatchSource.makeTimerSource(queue: self.cursorQueue)
             timer.schedule(deadline: .now(), repeating: .milliseconds(8))   // 120Hz
             timer.setEventHandler { [weak self] in
@@ -2343,17 +2363,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
               let loc = CGEvent(source: nil)?.location else { return }
         let bounds = CGDisplayBounds(displayID)
         guard bounds.width > 0, bounds.height > 0 else { return }
-        if bounds.contains(loc) {
-            let x = (loc.x - bounds.minX) / bounds.width
-            let y = (loc.y - bounds.minY) / bounds.height
-            if !lastCursorSent.visible
-                || abs(x - lastCursorSent.x) > 0.0004 || abs(y - lastCursorSent.y) > 0.0004 {
-                lastCursorSent = (x, y, true)
-                sendCursor(String(format: "\"x\":%.4f,\"y\":%.4f,\"v\":1", x, y))
-            }
-        } else if lastCursorSent.visible {
-            lastCursorSent.visible = false
-            sendCursor("\"v\":0")
+        if let fields = cursorEcho.poll(at: loc, in: bounds,
+                                        now: ProcessInfo.processInfo.systemUptime) {
+            sendCursor(fields)
         }
     }
 
@@ -2444,12 +2456,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 // ack round-trip must not wait for that.
                 self.cursorQueue.async { [weak self] in
                     guard let self else { return }
-                    if self.lastCursorSent.visible {
-                        self.sendCursor(String(format: "\"x\":%.4f,\"y\":%.4f,\"v\":1",
-                                              self.lastCursorSent.x, self.lastCursorSent.y))
-                    } else {
-                        self.sendCursor("\"v\":0")
-                    }
+                    self.sendCursor(self.cursorEcho.fields)
                 }
                 // No ack = nobody is listening (firewall, dead listener):
                 // drop the channel and let the TCP fallback carry on.
@@ -2814,12 +2821,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
 
-        lastPixelBuffer = pixelBuffer
-        lastCaptureAt = Date()
         capFrames += 1
-        #if DEBUG
-        scheduleSettleRefinement()
-        #endif
+        noteChangedScreen(pixelBuffer)
 
         // No receiver, or a pipeline stage is backed up: skip this frame.
         guard connectionReady else { return }
@@ -2827,6 +2830,13 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         if shouldDropFrame(reason: "pending_sends") { return }   // TCP send queue full
 
         encode(pixelBuffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer), generation: generation)
+    }
+
+    /// On `queue`.
+    private func noteChangedScreen(_ pixelBuffer: CVPixelBuffer) {
+        lastPixelBuffer = pixelBuffer
+        lastCaptureAt = Date()
+        scheduleSettleSharpening()
     }
 
     /// On `queue`: whether this stream has been delivering some other
@@ -2894,56 +2904,41 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         dropReplayTimer = nil
     }
 
-    #if DEBUG
-    /// Restart the settle countdown (must be called on `queue`). A changed
-    /// frame also ends any refinement in progress and restores the base rate
-    /// before that frame is encoded.
-    private func scheduleSettleRefinement() {
-        guard refineFrames > 0 else { return }
-        cancelSettleRefinement()
+    /// Must be called on `queue`.
+    private func scheduleSettleSharpening() {
+        guard quality == .ultra else { return }
+        cancelSettleSharpening()
+        settleSharpening.screenChanged()
+        let framesPerSecond = activeStreamConfigurationSnapshot?.framesPerSecond ?? 60
+        let interval = max(1, Int(ceil(1_000 / Double(framesPerSecond))))
+        let frameBudget = baseBitrate / 8 / max(1, framesPerSecond)
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        let interval = max(1, Int(ceil(1_000 / Double(activeStreamConfigurationSnapshot?.framesPerSecond ?? 60))))
-        timer.schedule(deadline: .now() + .milliseconds(refineIdleMs),
+        timer.schedule(deadline: .now() + .milliseconds(SettleSharpening.quietMilliseconds),
                        repeating: .milliseconds(interval))
-        refineRemaining = refineFrames
-        timer.setEventHandler { [weak self] in self?.refineStep() }
+        timer.setEventHandler { [weak self] in self?.sharpenStep(frameBudget: frameBudget) }
         timer.resume()
-        refineTimer = timer
+        settleTimer = timer
     }
 
-    private func cancelSettleRefinement() {
-        guard let timer = refineTimer else { return }
-        timer.cancel()
-        refineTimer = nil
-        if refineRemaining < refineFrames { setEncoderBitrate(baseBitrate) }
-        refineRemaining = 0
+    private func cancelSettleSharpening() {
+        settleTimer?.cancel()
+        settleTimer = nil
     }
 
-    private func refineStep() {
+    private func sharpenStep(frameBudget: Int) {
         guard !stopped, connectionReady, let pixelBuffer = lastPixelBuffer else {
-            cancelSettleRefinement()
+            cancelSettleSharpening()
             return
         }
         // Wait out backpressure; the timer ticks again one frame later.
         if isPipelineBackedUp() { return }
-        if refineRemaining == refineFrames {
-            setEncoderBitrate(Int(Double(baseBitrate) * refineBoost))
-            Log.info("settle refinement: \(refineFrames) frames at \(refineBoost)x")
+        guard settleSharpening.shouldEncodeAgain(frameBudget: frameBudget) else {
+            cancelSettleSharpening()
+            return
         }
-        refineRemaining -= 1
         encode(pixelBuffer, pts: CMClockGetTime(CMClockGetHostTimeClock()),
                generation: captureGenerationNow)
-        if refineRemaining <= 0 {
-            refineTimer?.cancel()
-            refineTimer = nil
-            setEncoderBitrate(baseBitrate)
-        }
     }
-
-    private func setEncoderBitrate(_ bitrate: Int) {
-        encoder?.setBitrate(bitrate)
-    }
-    #endif
 
     /// Re-encode the most recent pixel buffer once backpressure clears.
     private func replayLastFrameAfterDrop() {
@@ -3017,6 +3012,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                   self.captureGenerationNow == generation,
                   self.connectionGeneration == deliveryGeneration else { return }
             self.noteFrameDelivered()
+            self.settleSharpening.noteEncoded(bytes: frame.data.count)
             let capturedAtMs = Int64(frame.submittedAt.timeIntervalSince1970 * 1000)
             let sndMs = Int64(frame.emittedAt.timeIntervalSince1970 * 1000)
             var framed = Data("{\"cap\":\(capturedAtMs),\"snd\":\(sndMs)}".utf8)
@@ -3270,6 +3266,14 @@ extension MacSender {
 
     /// On `queue`: one frame, the way the capture callback submits it.
     func encodeForTesting(_ pixelBuffer: CVPixelBuffer, pts: CMTime) {
+        encode(pixelBuffer, pts: pts, generation: captureGenerationNow)
+    }
+
+    /// On `queue`: a changed screen on a connected sender, the way the capture
+    /// callback handles it.
+    func captureForTesting(_ pixelBuffer: CVPixelBuffer, pts: CMTime) {
+        connectionReady = true
+        noteChangedScreen(pixelBuffer)
         encode(pixelBuffer, pts: pts, generation: captureGenerationNow)
     }
 

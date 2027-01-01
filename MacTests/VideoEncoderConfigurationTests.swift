@@ -72,6 +72,7 @@ final class VideoEncoderConfigurationTests: XCTestCase {
             (kVTCompressionPropertyKey_MaxKeyFrameInterval, 3600 as CFNumber),
             (kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 60 as CFNumber),
             (kVTCompressionPropertyKey_MaxFrameDelayCount, 0 as CFNumber),
+            (kVTCompressionPropertyKey_ReferenceBufferCount, 1 as CFNumber),
             (kVTCompressionPropertyKey_AverageBitRate, 18_000_000 as CFNumber),
             (kVTCompressionPropertyKey_ExpectedFrameRate, 60 as CFNumber),
             (kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue),
@@ -89,6 +90,7 @@ final class VideoEncoderConfigurationTests: XCTestCase {
             (kVTCompressionPropertyKey_MaxKeyFrameInterval, 3600 as CFNumber),
             (kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 60 as CFNumber),
             (kVTCompressionPropertyKey_MaxFrameDelayCount, 0 as CFNumber),
+            (kVTCompressionPropertyKey_ReferenceBufferCount, 1 as CFNumber),
             (kVTCompressionPropertyKey_AverageBitRate, 25_000_000 as CFNumber),
             (kVTCompressionPropertyKey_ExpectedFrameRate, 55 as CFNumber),
             (kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue),
@@ -148,12 +150,19 @@ final class VideoEncoderConfigurationTests: XCTestCase {
         kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality as String,
     ]
 
+    /// Taken and reported only by the low-latency encoder of both codecs
+    /// (measured on Apple silicon).
+    private static let reportedByTheLowLatencyEncoderOnly: Set<String> = [
+        kVTCompressionPropertyKey_ReferenceBufferCount as String,
+    ]
+
     /// Whether a session that does not report `key` fails the test.
     private static func mustReport(_ key: String, hardware: Bool,
                                    rateControl: VideoEncoder.RateControl) -> Bool {
         if reportedByEveryEncoder.contains(key) { return true }
         #if arch(arm64)
-        return hardware && rateControl == .standard
+        return hardware && rateControl
+            == (reportedByTheLowLatencyEncoderOnly.contains(key) ? .lowLatency : .standard)
         #else
         return false
         #endif
@@ -193,9 +202,10 @@ final class VideoEncoderConfigurationTests: XCTestCase {
             for property in VideoEncoder.properties(for: configuration, bitrate: configuration.bitrate) {
                 let key = property.key as String
                 // A property added to the session has to be sorted into one
-                // of the two sets above before this test says anything.
+                // of the sets above before this test says anything.
                 XCTAssertTrue(Self.reportedByEveryEncoder.contains(key)
-                                  || Self.reportedByTheStandardHardwareEncoderOnly.contains(key),
+                                  || Self.reportedByTheStandardHardwareEncoderOnly.contains(key)
+                                  || Self.reportedByTheLowLatencyEncoderOnly.contains(key),
                               "\(key) is not classified", line: line)
                 guard let value = Self.copyProperty(session, property.key) else {
                     XCTAssertFalse(Self.mustReport(key, hardware: hardware, rateControl: rateControl),
